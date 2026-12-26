@@ -2,10 +2,11 @@
 #include <ws2tcpip.h>
 #include <cstdint>
 #include <iostream>
+#include <string>
 
 using namespace std;
 
-bool sendFile(SOCKET sock, const sockaddr_in& receiver, const char* path);
+bool sendFile(SOCKET sock, const sockaddr_in& receiver, const char* path, int mode);
 
 int makePacket(char* buffer, int capacity, uint8_t type, uint32_t transferId,
                uint32_t sequence, const char* data, uint16_t dataLength);
@@ -14,9 +15,19 @@ bool readPacket(const char* buffer, int packetLength, uint8_t& type,
                 int capacity, uint16_t& dataLength);
 
 int main(int argc, char* argv[]) {
-    if (argc != 1 && argc != 2) {
-        cerr << "Usage: sender [input file]\n";
+    if (argc < 1 || argc > 3) {
+        cerr << "Usage: sender [input file] [sw|gbn|sr]\n";
         return 1;
+    }
+    int mode = 0;
+    if (argc == 3) {
+        string name = argv[2];
+        if (name == "gbn") mode = 1;
+        else if (name == "sr") mode = 2;
+        else if (name != "sw") {
+            cerr << "Choose sw, gbn or sr\n";
+            return 1;
+        }
     }
     constexpr unsigned short PORT = 5000;
     constexpr int BUFFER_SIZE = 1042;
@@ -50,8 +61,8 @@ int main(int argc, char* argv[]) {
     receiverAddress.sin_port = htons(PORT);
     receiverAddress.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
 
-    if (argc == 2) {
-        bool sent = sendFile(senderSocket, receiverAddress, argv[1]);
+    if (argc >= 2) {
+        bool sent = sendFile(senderSocket, receiverAddress, argv[1], mode);
         closesocket(senderSocket);
         WSACleanup();
         return sent ? 0 : 1;

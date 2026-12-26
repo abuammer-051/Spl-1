@@ -2,10 +2,11 @@
 #include <ws2tcpip.h>
 #include <cstdint>
 #include <iostream>
+#include <string>
 
 using namespace std;
 
-bool receiveFile(SOCKET sock, const char* path);
+bool receiveFile(SOCKET sock, const char* path, int mode);
 
 int makePacket(char* buffer, int capacity, uint8_t type, uint32_t transferId,
                uint32_t sequence, const char* data, uint16_t dataLength);
@@ -14,9 +15,19 @@ bool readPacket(const char* buffer, int packetLength, uint8_t& type,
                 int capacity, uint16_t& dataLength);
 
 int main(int argc, char* argv[]) {
-    if (argc != 1 && argc != 2) {
-        cerr << "Usage: receiver [output file]\n";
+    if (argc < 1 || argc > 3) {
+        cerr << "Usage: receiver [output file] [sw|gbn|sr]\n";
         return 1;
+    }
+    int mode = 0;
+    if (argc == 3) {
+        string name = argv[2];
+        if (name == "gbn") mode = 1;
+        else if (name == "sr") mode = 2;
+        else if (name != "sw") {
+            cerr << "Choose sw, gbn or sr\n";
+            return 1;
+        }
     }
     constexpr unsigned short PORT = 5000;
     constexpr int BUFFER_SIZE = 1042;
@@ -49,9 +60,9 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (argc == 2) {
+    if (argc >= 2) {
         cout << "Receiver waiting for a file on 127.0.0.1:" << PORT << "..." << endl;
-        bool received = receiveFile(receiverSocket, argv[1]);
+        bool received = receiveFile(receiverSocket, argv[1], mode);
         closesocket(receiverSocket);
         WSACleanup();
         return received ? 0 : 1;

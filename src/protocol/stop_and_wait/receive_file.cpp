@@ -10,6 +10,8 @@ int makePacket(char*, int, uint8_t, uint32_t, uint32_t, const char*, uint16_t);
 bool readPacket(const char*, int, uint8_t&, uint32_t&, uint32_t&, char*, int, uint16_t&);
 uint32_t updateChecksum(uint32_t, const char*, int, bool&);
 uint16_t finishChecksum(uint32_t);
+int receiveGoBackN(uint32_t, uint32_t, const char*, uint16_t, char[4][1024], uint16_t[4], uint32_t&);
+int receiveSelectiveRepeat(uint32_t, uint32_t, const char*, uint16_t, char[4][1024], uint16_t[4], uint32_t&);
 
 static bool sendAck(SOCKET sock, const sockaddr_in& peer, uint32_t id, uint32_t sequence) {
  char ack[18];
@@ -19,7 +21,8 @@ static bool sendAck(SOCKET sock, const sockaddr_in& peer, uint32_t id, uint32_t 
   reinterpret_cast<const sockaddr*>(&peer), sizeof(peer)) == length;
 }
 
-bool receiveFile(SOCKET sock, const char* path) {
+bool receiveFile(SOCKET sock, const char* path, int mode) {
+ if (mode < 0 || mode > 2) return false;
  if (path == nullptr || path[0] == '\0') return false;
  if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) {
   cerr << "The output path already exists\n";
@@ -45,7 +48,10 @@ bool receiveFile(SOCKET sock, const char* path) {
  uint16_t expectedChecksum = 0;
  bool odd = false;
  uint64_t fileSize = 0, written = 0;
- char metadata[10];
+ char metadata[11];
+ uint16_t metadataLength = mode == 0 ? 10 : 11;
+ char buffered[4][1024];
+ uint16_t bufferedLengths[4]{};
  ULONGLONG deadline = GetTickCount64() + 30000;
 
  while (true) {
@@ -84,7 +90,12 @@ bool receiveFile(SOCKET sock, const char* path) {
   if (!readPacket(packet, count, type, id, sequence, data, sizeof(data), length)) continue;
 
   if (!started) {
-   if (type != 3 || sequence != 0 || length != 10) continue;
+   if (type != 3 || sequence != 0 || (length != 10 && length != 11)) continue;
+   int senderMode = length == 10 ? 0 : static_cast<unsigned char>(data[10]);
+   if (senderMode != mode || length != metadataLength) {
+    cerr << "Transfer mode does not match. Choose the same mode on both programs\n";
+    break;
+   }
    uint64_t size = 0;
    uint16_t checksum = 0;
    for (int i = 0; i < 8; i++) size = (size << 8) | static_cast<unsigned char>(data[i]);
@@ -95,7 +106,7 @@ bool receiveFile(SOCKET sock, const char* path) {
    expectedChecksum = checksum;
    transferId = id;
    sender = peer;
-   for (int i = 0; i < 10; i++) metadata[i] = data[i];
+   for (int i = 0; i < metadataLength; i++) metadata[i] = data[i];
    started = true;
    deadline = GetTickCount64() + 6000;
    cout << "Receiving " << fileSize << " bytes\n";
@@ -110,9 +121,9 @@ bool receiveFile(SOCKET sock, const char* path) {
    continue;
   }
 
-  if (type == 3 && sequence == 0 && length == 10) {
+  if (type == 3 && sequence == 0 && length == metadataLength) {
    bool same = true;
-   for (int i = 0; i < 10; i++) {
+   for (int i = 0; i < metadataLength; i++) {
     if (metadata[i] != data[i]) same = false;
    }
    if (same) sendAck(sock, sender, transferId, 0);
@@ -120,25 +131,49 @@ bool receiveFile(SOCKET sock, const char* path) {
   }
 
   if (type == 1) {
-   if (sequence > 0 && sequence < expected) {
-    sendAck(sock, sender, transferId, sequence);
-    continue;
-   }
-   if (sequence != expected || written >= fileSize) continue;
-   uint64_t remaining = fileSize - written;
+   uint32_t total = static_cast<uint32_t>((fileSize + 1023) / 1024);
+   if (sequence == 0 || sequence > total) continue;
+   uint64_t remaining = fileSize - static_cast<uint64_t>(sequence - 1) * 1024;
    uint16_t wanted = static_cast<uint16_t>(remaining > 1024 ? 1024 : remaining);
    if (length != wanted) continue;
 
-   DWORD stored = 0;
-   if (!WriteFile(file, data, length, &stored, nullptr) || stored != length) {
-    cerr << "Could not write the file\n";
-    break;
+   uint32_t ack = sequence;
+   int readyCount = 0;
+   if (mode == 1) {
+    readyCount = receiveGoBackN(sequence, expected, data, length,
+     buffered, bufferedLengths, ack);
+   } else if (mode == 2) {
+    readyCount = receiveSelectiveRepeat(sequence, expected, data, length,
+     buffered, bufferedLengths, ack);
+   } else {
+    if (sequence > expected) continue;
+    if (sequence == expected) {
+     int slot = expected % 4;
+     for (int i = 0; i < length; i++) buffered[slot][i] = data[i];
+     bufferedLengths[slot] = length;
+     readyCount = 1;
+    }
    }
-   sum = updateChecksum(sum, data, length, odd);
-   written += length;
-   expected++;
-   deadline = GetTickCount64() + 6000;
-   sendAck(sock, sender, transferId, sequence);
+   if (readyCount < 0) continue;
+
+   bool storedAll = true;
+   for (int i = 0; i < readyCount; i++) {
+    int slot = expected % 4;
+    uint16_t bytes = bufferedLengths[slot];
+    DWORD stored = 0;
+    if (!WriteFile(file, buffered[slot], bytes, &stored, nullptr) || stored != bytes) {
+     cerr << "Could not write the file\n";
+     storedAll = false;
+     break;
+    }
+    sum = updateChecksum(sum, buffered[slot], bytes, odd);
+    written += bytes;
+    bufferedLengths[slot] = 0;
+    expected++;
+   }
+   if (!storedAll) break;
+   if (readyCount > 0) deadline = GetTickCount64() + 6000;
+   sendAck(sock, sender, transferId, ack);
    continue;
   }
 
